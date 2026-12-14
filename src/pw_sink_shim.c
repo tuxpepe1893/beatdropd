@@ -9,6 +9,7 @@
  */
 
 #define _GNU_SOURCE
+#include <errno.h>
 #include <math.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -22,7 +23,7 @@
 #include <spa/pod/builder.h>
 #include <spa/pod/parser.h>
 
-typedef void (*beatdrop_pw_audio_cb)(void *userdata,
+typedef bool (*beatdrop_pw_audio_cb)(void *userdata,
                                      const float *interleaved_stereo,
                                      uint32_t frames,
                                      float mvsc,
@@ -38,7 +39,13 @@ struct beatdrop_pw_ctx {
     uint32_t sample_rate;
     uint32_t period_frames;
     float mvsc;
+    float channel_gain;
+    float master_gain;
+    float soft_gain;
+    int error;
+    unsigned settling;
     bool muted;
+    bool soft_muted;
     bool active;
     bool updating_soft_vol;
 };
@@ -50,6 +57,30 @@ static void on_signal(void *data, int signal_number)
     pw_main_loop_quit(ctx->loop);
 }
 
+static bool silenced(const struct beatdrop_pw_ctx *ctx)
+{
+    return ctx->error || ctx->muted || ctx->soft_muted || !(ctx->mvsc > 0.0f);
+}
+
+static void fail_closed(struct beatdrop_pw_ctx *ctx, int error)
+{
+    if (!ctx->error) {
+        ctx->error = error;
+        ctx->cb(ctx->userdata, NULL, 0, 0.0f, false, true);
+        pw_main_loop_quit(ctx->loop);
+    }
+}
+
+/* Never reconnect an existing sink with stale controls after IPC failure. */
+static void deliver(struct beatdrop_pw_ctx *ctx, const float *samples, uint32_t frames,
+                    bool active, bool muted)
+{
+    if (!ctx->error && !ctx->cb(ctx->userdata, samples, frames, ctx->mvsc, active, muted)) {
+        ctx->error = -EPIPE;
+        pw_main_loop_quit(ctx->loop);
+    }
+}
+
 static void on_state_changed(void *data,
                              enum pw_stream_state old_state,
                              enum pw_stream_state state,
@@ -59,98 +90,115 @@ static void on_state_changed(void *data,
     (void)old_state;
     ctx->active = (state == PW_STREAM_STATE_STREAMING);
     if (!ctx->active && ctx->cb) {
-        ctx->cb(ctx->userdata, NULL, 0, ctx->mvsc, false, ctx->muted);
+        deliver(ctx, NULL, 0, false, silenced(ctx));
     }
     if (state == PW_STREAM_STATE_ERROR) {
         fprintf(stderr, "beatdropd-pw: stream error: %s\n", error ? error : "unknown");
-        pw_main_loop_quit(ctx->loop);
+        fail_closed(ctx, -EIO);
     }
 }
 
-static void reset_soft_volume_to_unity(struct beatdrop_pw_ctx *ctx)
+/* Intercept Props before the adapter applies them. Updating the published
+ * parameters alone leaves channelVolumes applied a second time in the mixer.
+ * Report the effective logical gain while explicitly keeping software gain
+ * at unity in the SAME update. Rust enforces mute on every outgoing packet. */
+static void apply_controls(struct beatdrop_pw_ctx *ctx, bool was_silent)
 {
-    uint8_t buf[256];
+    uint8_t buf[512];
     struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
     const float unity[2] = { 1.0f, 1.0f };
-    const struct spa_pod *params[1];
-
-    if (ctx->updating_soft_vol || !ctx->stream)
-        return;
-
-    ctx->updating_soft_vol = true;
-    params[0] = spa_pod_builder_add_object(
-        &b,
-        SPA_TYPE_OBJECT_Props, SPA_PARAM_Props,
+    const float gain = fminf(ctx->soft_gain, ctx->channel_gain * ctx->master_gain);
+    const float channels[2] = { gain, gain };
+    const struct spa_pod *props = spa_pod_builder_add_object(
+        &b, SPA_TYPE_OBJECT_Props, SPA_PARAM_Props,
+        SPA_PROP_volume, SPA_POD_Float(1.0f),
+        SPA_PROP_channelVolumes, SPA_POD_Array(sizeof(float), SPA_TYPE_Float, 2, channels),
+        SPA_PROP_mute, SPA_POD_Bool(ctx->muted || ctx->soft_muted),
         SPA_PROP_softMute, SPA_POD_Bool(false),
         SPA_PROP_softVolumes, SPA_POD_Array(sizeof(float), SPA_TYPE_Float, 2, unity));
-    pw_stream_update_params(ctx->stream, params, 1);
+    if (!props) {
+        fail_closed(ctx, -ENOSPC);
+        return;
+    }
+
+    /* Main-loop callbacks are serialized. Clear partial Rust periods before
+     * accepting any data with changed controls. During reductions, discard two
+     * more buffers and send silence for the DSP gain ramp. An IPC packet or
+     * device period already queued before the event cannot be withdrawn. */
+    const float previous = ctx->mvsc;
+    ctx->mvsc = cbrtf(gain);
+    if (ctx->active && (previous != ctx->mvsc || was_silent != silenced(ctx))) {
+        deliver(ctx, NULL, 0, false, silenced(ctx));
+        if (ctx->mvsc < previous || was_silent)
+            ctx->settling = 2;
+    }
+
+    ctx->updating_soft_vol = true;
+    const int rc = pw_stream_set_param(ctx->stream, SPA_PARAM_Props, props);
     ctx->updating_soft_vol = false;
+    if (rc < 0)
+        fail_closed(ctx, rc);
+}
+
+/* IPC has a single gain for both channels. Never raise the quieter side. */
+static bool stereo_gain(const struct spa_pod *pod, float *gain)
+{
+    uint32_t n, size, type;
+    const float *v = spa_pod_get_array_full(pod, &n, &size, &type);
+    if (!v || n != 2 || size != sizeof(float) || type != SPA_TYPE_Float ||
+        !isfinite(v[0]) || !isfinite(v[1]) || v[0] < 0 || v[1] < 0)
+        return false;
+    *gain = fminf(1.0f, fminf(v[0], v[1]));
+    return true;
 }
 
 static void on_param_changed(void *data, uint32_t id, const struct spa_pod *param)
 {
     struct beatdrop_pw_ctx *ctx = data;
-    if (!param || id != SPA_PARAM_Props)
+    if (!param || id != SPA_PARAM_Props || ctx->updating_soft_vol || ctx->error)
         return;
-
+    if (!spa_pod_is_object(param)) {
+        fail_closed(ctx, -EINVAL);
+        return;
+    }
     const struct spa_pod_prop *prop;
     const struct spa_pod_object *obj = (const struct spa_pod_object *)param;
-    bool saw_vol = false;
-    bool soft_needs_unity = false;
-    float linear_cubic = -1.0f;
-
+    bool changed = false;
+    const bool was_silent = silenced(ctx);
     SPA_POD_OBJECT_FOREACH(obj, prop) {
-        if (prop->key == SPA_PROP_mute) {
-            bool m = false;
-            if (spa_pod_get_bool(&prop->value, &m) == 0)
-                ctx->muted = m;
-        } else if (prop->key == SPA_PROP_channelVolumes) {
-            uint32_t n = 0;
-            const float *vols = spa_pod_get_array(&prop->value, &n);
-            if (vols && n > 0) {
-                float sum = 0.0f;
-                for (uint32_t i = 0; i < n; i++) {
-                    float v = vols[i];
-                    if (isfinite(v) && v >= 0.0f)
-                        sum += v;
-                }
-                linear_cubic = sum / (float)n;
-                saw_vol = true;
-            }
-        } else if (prop->key == SPA_PROP_volume && !saw_vol) {
-            float v = 1.0f;
-            if (spa_pod_get_float(&prop->value, &v) == 0 && isfinite(v) && v >= 0.0f) {
-                linear_cubic = v;
-                saw_vol = true;
-            }
-        } else if (prop->key == SPA_PROP_softVolumes) {
-            uint32_t n = 0;
-            const float *sv = spa_pod_get_array(&prop->value, &n);
-            if (sv && n > 0) {
-                for (uint32_t i = 0; i < n; i++) {
-                    if (fabsf(sv[i] - 1.0f) > 1e-3f)
-                        soft_needs_unity = true;
-                }
-            }
-        } else if (prop->key == SPA_PROP_softMute) {
-            bool sm = false;
-            if (spa_pod_get_bool(&prop->value, &sm) == 0 && sm)
-                soft_needs_unity = true;
+        switch (prop->key) {
+        case SPA_PROP_mute:
+            if (spa_pod_get_bool(&prop->value, &ctx->muted) < 0)
+                goto invalid;
+            break;
+        case SPA_PROP_softMute:
+            if (spa_pod_get_bool(&prop->value, &ctx->soft_muted) < 0)
+                goto invalid;
+            break;
+        case SPA_PROP_channelVolumes:
+            if (!stereo_gain(&prop->value, &ctx->channel_gain))
+                goto invalid;
+            break;
+        case SPA_PROP_softVolumes:
+            if (!stereo_gain(&prop->value, &ctx->soft_gain))
+                goto invalid;
+            break;
+        case SPA_PROP_volume:
+            if (spa_pod_get_float(&prop->value, &ctx->master_gain) < 0 ||
+                !isfinite(ctx->master_gain) || ctx->master_gain < 0)
+                goto invalid;
+            ctx->master_gain = fminf(1.0f, ctx->master_gain);
+            break;
+        default:
+            continue;
         }
+        changed = true;
     }
-
-    if (saw_vol) {
-        /* PipeWire desktop sliders use cubic scaling (gain = slider^3). */
-        float slider = cbrtf(linear_cubic);
-        if (!isfinite(slider) || slider < 0.0f)
-            slider = 0.0f;
-        if (slider > 1.0f)
-            slider = 1.0f;
-        ctx->mvsc = slider;
-    }
-
-    if (soft_needs_unity)
-        reset_soft_volume_to_unity(ctx);
+    if (changed)
+        apply_controls(ctx, was_silent);
+    return;
+invalid:
+    fail_closed(ctx, -EINVAL);
 }
 
 static void on_process(void *data)
@@ -169,12 +217,14 @@ static void on_process(void *data)
             uint32_t n_frames = chunk->size / stride;
             const uint8_t *base = (const uint8_t *)buf->datas[0].data + chunk->offset;
             if (n_frames > 0 && ctx->cb) {
-                ctx->cb(ctx->userdata,
-                        (const float *)base,
-                        n_frames,
-                        ctx->mvsc,
-                        true,
-                        ctx->muted);
+                const bool muted = silenced(ctx);
+                const bool settling = !muted && ctx->settling > 0;
+                if (settling)
+                    ctx->settling--;
+                if (muted || settling || !ctx->active)
+                    deliver(ctx, NULL, n_frames, ctx->active && !settling, muted);
+                else
+                    deliver(ctx, (const float *)base, n_frames, true, false);
             }
         }
     }
@@ -205,8 +255,12 @@ int beatdrop_pw_run_sink(uint32_t sample_rate,
     ctx.sample_rate = sample_rate ? sample_rate : 48000;
     ctx.period_frames = period_frames ? period_frames : 256;
     ctx.mvsc = (isfinite(initial_mvsc) && initial_mvsc >= 0.0f && initial_mvsc <= 1.0f)
-        ? initial_mvsc : 1.0f;
+        ? initial_mvsc : 0.0f;
 
+    ctx.channel_gain = ctx.mvsc * ctx.mvsc * ctx.mvsc;
+    ctx.master_gain = ctx.soft_gain = 1.0f;
+
+    /* Serialize callbacks on the main loop. IPC may reconnect or allocate. */
     ctx.loop = pw_main_loop_new(NULL);
     if (!ctx.loop) {
         pw_deinit();
@@ -230,7 +284,7 @@ int beatdrop_pw_run_sink(uint32_t sample_rate,
         PW_KEY_NODE_DESCRIPTION, "Built-in Speakers",
         PW_KEY_NODE_NICK, "Built-in Speakers",
         PW_KEY_DEVICE_ICON_NAME, "audio-speakers",
-        PW_KEY_PRIORITY_SESSION, "1000",
+        PW_KEY_PRIORITY_SESSION, "1",
         PW_KEY_PRIORITY_DRIVER, "1000",
         PW_KEY_NODE_LATENCY, latency_str,
         PW_KEY_AUDIO_RATE, rate_str,
@@ -264,7 +318,7 @@ int beatdrop_pw_run_sink(uint32_t sample_rate,
         ctx.stream,
         PW_DIRECTION_INPUT,
         PW_ID_ANY,
-        PW_STREAM_FLAG_MAP_BUFFERS | PW_STREAM_FLAG_RT_PROCESS,
+        PW_STREAM_FLAG_MAP_BUFFERS,
         params,
         1);
     if (ret < 0) {
@@ -275,11 +329,12 @@ int beatdrop_pw_run_sink(uint32_t sample_rate,
         return ret;
     }
 
-    reset_soft_volume_to_unity(&ctx);
-    pw_main_loop_run(ctx.loop);
+    apply_controls(&ctx, true);
+    if (!ctx.error)
+        pw_main_loop_run(ctx.loop);
 
     pw_stream_destroy(ctx.stream);
     pw_main_loop_destroy(ctx.loop);
     pw_deinit();
-    return 0;
+    return ctx.error;
 }

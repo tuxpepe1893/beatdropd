@@ -1,0 +1,54 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+@prefix doap: <http://usefulinc.com/ns/doap#> .
+@prefix lv2:  <http://lv2plug.in/ns/lv2core#> .
+@prefix rdf:  <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+
+<urn:omarchy:gravity:j715:voice>
+    a lv2:Plugin, lv2:FilterPlugin ;
+    doap:name "Gravity J715 Voicing" ;
+    doap:license <https://spdx.org/licenses/GPL-2.0-or-later.html> ;
+    rdfs:comment "Stereo voicing at 48 kHz for six SGv2 program inputs. Requires independent SGv2 speaker protection. Missing or invalid tuning mutes all outputs and reports a fault. Create a fresh instance after deactivation." ;
+    lv2:port [
+        a lv2:InputPort, lv2:AudioPort ;
+        lv2:index 0 ; lv2:symbol "in_0" ; lv2:name "Left"
+    ] , [
+        a lv2:InputPort, lv2:AudioPort ;
+        lv2:index 1 ; lv2:symbol "in_1" ; lv2:name "Right"
+    ] , [
+        a lv2:OutputPort, lv2:AudioPort ;
+        lv2:index 2 ; lv2:symbol "out_0" ; lv2:name "Left Woofer 1"
+    ] , [
+        a lv2:OutputPort, lv2:AudioPort ;
+        lv2:index 3 ; lv2:symbol "out_1" ; lv2:name "Right Woofer 1"
+    ] , [
+        a lv2:OutputPort, lv2:AudioPort ;
+        lv2:index 4 ; lv2:symbol "out_2" ; lv2:name "Left Tweeter"
+    ] , [
+        a lv2:OutputPort, lv2:AudioPort ;
+        lv2:index 5 ; lv2:symbol "out_3" ; lv2:name "Right Tweeter"
+    ] , [
+        a lv2:OutputPort, lv2:AudioPort ;
+        lv2:index 6 ; lv2:symbol "out_4" ; lv2:name "Left Woofer 2"
+    ] , [
+        a lv2:OutputPort, lv2:AudioPort ;
+        lv2:index 7 ; lv2:symbol "out_5" ; lv2:name "Right Woofer 2"
+    ] , [
+        a lv2:InputPort, lv2:ControlPort ;
+        lv2:index 8 ; lv2:symbol "volume" ; lv2:name "Volume" ;
+        lv2:minimum 0.0 ; lv2:maximum 1.0 ; lv2:default 0.0
+    ] , [
+        a lv2:InputPort, lv2:ControlPort ;
+        lv2:index 9 ; lv2:symbol "volume_db" ; lv2:name "Volume dB override" ;
+        lv2:default 1.0 ; lv2:portProperty lv2:integer, lv2:enumeration ;
+        lv2:scalePoint [ rdf:value 1 ; rdfs:label "Automatic" ] ;
+        rdfs:comment "Only 1 selects automatic volume. Any manual override mutes the instance and reports a fault."
+    ] , [
+        a lv2:OutputPort, lv2:ControlPort ;
+        lv2:index 10 ; lv2:symbol "health" ; lv2:name "Voicing health" ;
+        lv2:minimum 0 ; lv2:maximum 1 ; lv2:default 1 ;
+        lv2:portProperty lv2:integer, lv2:enumeration ;
+        lv2:scalePoint [ rdf:value 0 ; rdfs:label "Ready" ] ,
+                       [ rdf:value 1 ; rdfs:label "Fault" ] ;
+        rdfs:comment "A positive value indicates a voicing fault. Zero says nothing about speaker protection."
+    ] .

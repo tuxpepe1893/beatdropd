@@ -4,19 +4,19 @@
 //! Runs inside the logged-in user's PipeWire session (`beatdropd-pipewire.service`),
 //! registers `"Built-in Speakers"` natively in PipeWire, and streams unity-gain stereo
 //! `f32` audio + desktop `mvsc` volume + mute state to the privileged system daemon
-//! over `/run/beatdropd/audio.sock`.
+//! over `/run/omarchy-gravity-audio/audio.sock`.
 
 use std::path::Path;
 
 #[cfg(all(target_os = "linux", feature = "pipewire"))]
 mod imp {
     use std::ffi::c_void;
-    use std::path::{Path, PathBuf};
-    use std::time::{Duration, Instant};
+    use std::path::Path;
+    use std::time::Duration;
 
-    use tracing::{info, warn};
+    use tracing::info;
 
-    use crate::ipc::UnixAudioClient;
+    use crate::ipc::{UnixAudioClient, boottime_ns};
 
     type AudioCallback = unsafe extern "C" fn(
         userdata: *mut c_void,
@@ -25,8 +25,10 @@ mod imp {
         mvsc: f32,
         active: bool,
         muted: bool,
-    );
+    ) -> bool;
 
+    #[link(name = "pw_sink_shim", kind = "static")]
+    #[link(name = "pipewire-0.3")]
     unsafe extern "C" {
         fn beatdrop_pw_run_sink(
             sample_rate: u32,
@@ -38,74 +40,59 @@ mod imp {
     }
 
     struct SinkState {
-        sock_path: PathBuf,
-        client: Option<UnixAudioClient>,
+        client: UnixAudioClient,
         period_frames: usize,
         accum: Vec<f32>,
-        last_reconnect: Instant,
+        first_ns: u64,
+        muted_frames: usize,
     }
 
     impl SinkState {
-        fn ensure_connected(&mut self) -> bool {
-            if self.client.is_some() {
-                return true;
-            }
-            if self.last_reconnect.elapsed() < Duration::from_millis(250) {
-                return false;
-            }
-            self.last_reconnect = Instant::now();
-            match UnixAudioClient::connect(&self.sock_path) {
-                Ok(c) => {
-                    self.period_frames = c.hello.period_frames as usize;
-                    self.accum.clear();
-                    info!(
-                        socket = %self.sock_path.display(),
-                        rate = c.hello.sample_rate_hz,
-                        period = c.hello.period_frames,
-                        "connected PipeWire sink to beatdropd system daemon"
-                    );
-                    self.client = Some(c);
-                    true
-                }
-                Err(_) => false,
-            }
-        }
-
-        fn push_audio(&mut self, samples: &[f32], mvsc: f32, active: bool, muted: bool) {
-            if !self.ensure_connected() {
-                return;
-            }
+        fn push_audio(
+            &mut self,
+            samples: &[f32],
+            frames: usize,
+            mvsc: f32,
+            active: bool,
+            muted: bool,
+        ) -> std::io::Result<()> {
+            let now = boottime_ns()?;
+            let chunk_samples = self.period_frames * 2;
             if !active || muted {
                 self.accum.clear();
-                let zeros = vec![0.0_f32; self.period_frames * 2];
-                if let Some(ref mut c) = self.client {
-                    if c.send_interleaved(&zeros, mvsc, active, muted).is_err() {
-                        warn!("lost connection to beatdropd system daemon; will reconnect");
-                        self.client = None;
+                // Immediate transitions use zero frames. For a small PipeWire
+                // quantum, don't flood the server with whole muted periods.
+                if !active {
+                    self.muted_frames = 0;
+                } else {
+                    self.muted_frames += frames;
+                    if self.muted_frames < self.period_frames {
+                        return Ok(());
                     }
+                    self.muted_frames %= self.period_frames;
                 }
-                return;
+                return self
+                    .client
+                    .send_interleaved(&[0.; 512], mvsc, active, muted, now);
             }
 
-            self.accum.extend_from_slice(samples);
-            let chunk_samples = self.period_frames * 2;
-            while self.accum.len() >= chunk_samples {
-                let mut failed = false;
-                if let Some(ref mut c) = self.client {
-                    if c.send_interleaved(&self.accum[..chunk_samples], mvsc, true, false)
-                        .is_err()
-                    {
-                        failed = true;
-                    }
-                }
-                self.accum.drain(..chunk_samples);
-                if failed {
-                    warn!("lost connection to beatdropd system daemon; will reconnect");
-                    self.client = None;
-                    self.accum.clear();
-                    break;
-                }
+            self.muted_frames = 0;
+            if self.accum.is_empty() {
+                self.first_ns = now;
             }
+            self.accum.extend_from_slice(samples);
+            while self.accum.len() >= chunk_samples {
+                self.client.send_interleaved(
+                    &self.accum[..chunk_samples],
+                    mvsc,
+                    true,
+                    false,
+                    self.first_ns,
+                )?;
+                self.accum.drain(..chunk_samples);
+                self.first_ns = now;
+            }
+            Ok(())
         }
     }
 
@@ -116,20 +103,22 @@ mod imp {
         mvsc: f32,
         active: bool,
         muted: bool,
-    ) {
+    ) -> bool {
         let state = unsafe { &mut *(userdata as *mut SinkState) };
         let slice = if interleaved_stereo.is_null() || frames == 0 {
             &[]
         } else {
             unsafe { std::slice::from_raw_parts(interleaved_stereo, (frames as usize) * 2) }
         };
-        state.push_audio(slice, mvsc, active, muted);
+        state
+            .push_audio(slice, frames as usize, mvsc, active, muted)
+            .is_ok()
     }
 
     pub fn run(audio_socket: &Path, initial_mvsc: f64) -> Result<(), String> {
         crate::runtime::linux_rt::pin_to_efficiency_cores();
         // Wait briefly for system daemon socket to learn exact period_frames/rate,
-        // or start with 48000 / 256 and reconnect seamlessly once beatdropd comes up.
+        // before publishing. A failed live IPC session must withdraw the sink.
         let mut rate = 48_000u32;
         let mut period = 256u32;
         let mut initial_client = None;
@@ -143,12 +132,15 @@ mod imp {
             std::thread::sleep(Duration::from_millis(100));
         }
 
+        if initial_client.is_none() || rate != 48_000 || period != 256 {
+            return Err("no ready J715 protection service at 48 kHz/256 frames".into());
+        }
         let mut state = SinkState {
-            sock_path: audio_socket.to_path_buf(),
-            client: initial_client,
+            client: initial_client.unwrap(),
             period_frames: period as usize,
             accum: Vec::with_capacity((period as usize) * 8),
-            last_reconnect: Instant::now() - Duration::from_secs(1),
+            first_ns: 0,
+            muted_frames: 0,
         };
 
         info!(

@@ -1,14 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! `beatdropd` — Unified speaker safety and 10-stage acoustic DSP daemon.
 //!
-//! Fail-closed startup contract:
-//! 1. Read hardware identity (`acoustic-id`, `speaker-id`, `spts`) from `/proc/device-tree`.
-//! 2. Load the compiled per-model JSON config and verify its SHA-256 against the embedded allowlist.
-//!    If missing, malformed, or hash-mismatched -> exit immediately (speakers remain hardware-muted).
-//! 3. Merge per-unit ADT `spts` calibration and restore persisted thermal state.
-//! 4. Lock the standard ALSA `"Speaker Volume Unlock"` kcontrol (`0xdec1be16` strict 50 ms
-//!    hard-IRQ watchdog, zero custom kernel UAPI) and start real-time audio processing.
+//! Experimental Omarchy J715 adapter. No automatic service activation.
 
+#[cfg(target_os = "linux")]
+mod aurora;
+mod j715;
 mod config;
 mod dsp;
 mod excursion;
@@ -20,6 +17,8 @@ mod pw_sink;
 mod runtime;
 mod safety;
 mod thermal;
+#[cfg(test)]
+mod voicing;
 
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
@@ -27,270 +26,58 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use config::{
-    DEFAULT_CONFIG_DIR, DEFAULT_DT_ROOT, EXPECTED_CONFIG_HASHES, ExpectedHashEntry,
+    ExpectedHashEntry,
     HardwareIdentity, load_and_verify_config,
 };
 use dsp::SpeakerPipeline;
+#[cfg(test)]
 use runtime::RuntimeOptions;
 use tracing::{error, info};
 
-fn usage() {
-    eprintln!(
-        "Usage:\n  \
-         beatdropd [--config-dir DIR] [--dt-root DIR] [--verify]\n            \
-                   [--state-file FILE] [--control-dev DEV] [--playback-pcm DEV]\n            \
-                   [--sense-pcm DEV] [--input-pcm DEV] [--audio-socket PATH]\n            \
-                   [--control-socket PATH|none] [--wait-card-secs N]\n            \
-                   [--mvsc 0.0..1.0] [--period-frames N] [--periods N] [--idle-mute-ms N]\n  \
-         beatdropd --pipewire-sink [--audio-socket PATH] [--mvsc 0.0..1.0]\n  \
-         beatdropd --render IN.f32 OUT.f32 --config FILE.json --expected-sha256 HEX --acoustic-id N [--speaker-id M] [--mvsc 1.0]\n"
-    );
+fn main() -> ExitCode {
+    tracing_subscriber::fmt().init();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match dispatch(&args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(reason) => {
+            error!("refused: {reason}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
-fn main() -> ExitCode {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
-
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "-h" || a == "--help") {
-        usage();
-        return ExitCode::SUCCESS;
-    }
-
-    if let Some(pos) = args.iter().position(|a| a == "--render") {
-        return match run_render(&args, pos) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                error!("{e}");
-                ExitCode::FAILURE
-            }
-        };
-    }
-
-    let mut config_dir = PathBuf::from(DEFAULT_CONFIG_DIR);
-    let mut dt_root = PathBuf::from(DEFAULT_DT_ROOT);
-    let mut verify_only = false;
-    let mut pipewire_sink_mode = false;
-    let mut rt_opts = RuntimeOptions::default();
-
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--config-dir" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    config_dir = PathBuf::from(v);
-                } else {
-                    error!("--config-dir requires a path");
-                    return ExitCode::FAILURE;
-                }
-            }
-            "--dt-root" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    dt_root = PathBuf::from(v);
-                } else {
-                    error!("--dt-root requires a path");
-                    return ExitCode::FAILURE;
-                }
-            }
-            "--state-file" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    rt_opts.state_path = PathBuf::from(v);
-                } else {
-                    error!("--state-file requires a path");
-                    return ExitCode::FAILURE;
-                }
-            }
-            "--control-dev" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    rt_opts.control_dev = Some(PathBuf::from(v));
-                } else {
-                    error!("--control-dev requires a device path");
-                    return ExitCode::FAILURE;
-                }
-            }
-            "--playback-pcm" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    rt_opts.playback_pcm = Some(PathBuf::from(v));
-                } else {
-                    error!("--playback-pcm requires a device path");
-                    return ExitCode::FAILURE;
-                }
-            }
-            "--sense-pcm" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    rt_opts.sense_pcm = Some(PathBuf::from(v));
-                } else {
-                    error!("--sense-pcm requires a device path");
-                    return ExitCode::FAILURE;
-                }
-            }
-            "--input-pcm" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    rt_opts.input_pcm = Some(PathBuf::from(v));
-                } else {
-                    error!("--input-pcm requires a device path");
-                    return ExitCode::FAILURE;
-                }
-            }
-            "--control-socket" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    rt_opts.control_socket = if v == "none" {
-                        None
-                    } else {
-                        Some(PathBuf::from(v))
-                    };
-                } else {
-                    error!("--control-socket requires a path or 'none'");
-                    return ExitCode::FAILURE;
-                }
-            }
-            "--mvsc" => {
-                i += 1;
-                match args.get(i).and_then(|v| v.parse::<f64>().ok()) {
-                    Some(v) if v.is_finite() => rt_opts.initial_mvsc = v.clamp(0.0, 1.0),
-                    _ => {
-                        error!("--mvsc requires a finite float in 0.0..=1.0");
-                        return ExitCode::FAILURE;
-                    }
-                }
-            }
-            "--period-frames" => {
-                i += 1;
-                match args.get(i).and_then(|v| v.parse::<usize>().ok()) {
-                    Some(v) if (64..=1024).contains(&v) => rt_opts.period_frames = v,
-                    _ => {
-                        error!("--period-frames requires an integer in 64..=1024");
-                        return ExitCode::FAILURE;
-                    }
-                }
-            }
-            "--periods" => {
-                i += 1;
-                match args.get(i).and_then(|v| v.parse::<usize>().ok()) {
-                    Some(v) if (2..=8).contains(&v) => rt_opts.periods = v,
-                    _ => {
-                        error!("--periods requires an integer in 2..=8");
-                        return ExitCode::FAILURE;
-                    }
-                }
-            }
-            "--idle-mute-ms" => {
-                i += 1;
-                match args.get(i).and_then(|v| v.parse::<u64>().ok()) {
-                    Some(v) if v >= 50 => rt_opts.idle_mute_ms = v,
-                    _ => {
-                        error!("--idle-mute-ms requires an integer >= 50");
-                        return ExitCode::FAILURE;
-                    }
-                }
-            }
-            "--audio-socket" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    rt_opts.audio_socket = PathBuf::from(v);
-                } else {
-                    error!("--audio-socket requires a path");
-                    return ExitCode::FAILURE;
-                }
-            }
-            "--wait-card-secs" => {
-                i += 1;
-                match args.get(i).and_then(|v| v.parse::<u64>().ok()) {
-                    Some(v) => rt_opts.wait_card_secs = v,
-                    None => {
-                        error!("--wait-card-secs requires a non-negative integer");
-                        return ExitCode::FAILURE;
-                    }
-                }
-            }
-            "--pipewire-sink" => pipewire_sink_mode = true,
-            "--verify" => verify_only = true,
-            other => {
-                error!("unknown argument: {other}");
-                usage();
-                return ExitCode::FAILURE;
-            }
+fn dispatch(args: &[String]) -> Result<(), String> {
+    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    match args.as_slice() {
+        ["--verify","--config-dir",configs,"--dt-root",dt] |
+        ["--verify","--dt-root",dt,"--config-dir",configs] => {
+            let cfg = j715::verify(dt.as_ref(), configs.as_ref())?;
+            SpeakerPipeline::new(&cfg).map_err(|_| "DSP construction failed")?;
+            info!("verified J715 configuration and DSP offline");
+            Ok(())
         }
-        i += 1;
-    }
-
-    if pipewire_sink_mode {
-        return match pw_sink::run_pipewire_sink(&rt_opts.audio_socket, rt_opts.initial_mvsc) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                error!("{e}");
-                ExitCode::FAILURE
-            }
-        };
-    }
-
-    let hw = match HardwareIdentity::from_device_tree(&dt_root) {
-        Ok(h) => h,
-        Err(e) => {
-            error!("fail-closed: {e}");
-            return ExitCode::FAILURE;
+        #[cfg(all(target_os="linux", not(any(feature="verify-only",feature="silent-only"))))]
+        ["--pipewire-sink"] => pw_sink::run_pipewire_sink(j715::SOCKET.as_ref(), 0.0),
+        #[cfg(all(target_os="linux", feature="silent-only", not(feature="verify-only")))]
+        ["--pilot-version"] => {
+            println!("J715-ZERO-ONLY-V1");
+            Ok(())
         }
-    };
-    let cfg_path = hw.config_path(&config_dir);
-    let cfg = match load_and_verify_config(&cfg_path, &hw, EXPECTED_CONFIG_HASHES) {
-        Ok(c) => c,
-        Err(e) => {
-            error!("fail-closed: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let mut pipeline = match SpeakerPipeline::new(&cfg) {
-        Ok(p) => p,
-        Err(e) => {
-            error!("fail-closed: pipeline init failed: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    info!(
-        model = %cfg.model_label,
-        acoustic_id = cfg.acoustic_id,
-        drivers = cfg.output_channels,
-        spts_records = hw.spts.len(),
-        "verified config and initialized speaker pipeline"
-    );
-
-    if verify_only {
-        return ExitCode::SUCCESS;
+        // Only the separate, qualified SGv2 process may own the hardware.
+        // Keep the standalone backend available to synthetic tests only.
+        _ => Err("expected --verify --config-dir DIR --dt-root DIR for offline verification".into()),
     }
+}
 
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (&mut pipeline, &rt_opts);
-        error!("live ALSA + kernel watchdog loop is Linux-only; use --render or --verify on macOS");
-        ExitCode::FAILURE
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        match runtime::linux_rt::run_linux_daemon(&cfg, &mut pipeline, &rt_opts) {
-            Ok(()) => {
-                info!("beatdropd shut down cleanly with speakers hardware-muted");
-                ExitCode::SUCCESS
-            }
-            Err(e) => {
-                error!("fail-closed runtime exit: {e}");
-                ExitCode::FAILURE
-            }
-        }
+#[cfg(test)]
+#[test]
+fn no_implicit_activation_or_live_redirects() {
+    for bad in [
+        vec![], vec!["--silent-check"], vec!["--session"], vec!["--silent-check", "--session"], vec!["--session","--dt-root","/tmp"],
+        vec!["--verify","--pipewire-sink"], vec!["--session","--input-pcm","x"],
+        vec!["--session","--mvsc","1"], vec!["--pipewire-sink","--audio-socket","x"],
+    ] {
+        assert!(dispatch(&bad.into_iter().map(String::from).collect::<Vec<_>>()).is_err());
     }
 }
 
@@ -298,6 +85,7 @@ fn main() -> ExitCode {
 ///
 /// Input: interleaved stereo float32 LE (`L, R, L, R, ...`)
 /// Output: interleaved N-channel float32 LE (`ch0, ch1, ..., chN-1, ...`)
+#[allow(dead_code)]
 fn run_render(args: &[String], pos: usize) -> Result<(), String> {
     let in_path = PathBuf::from(args.get(pos + 1).ok_or("--render requires IN.f32")?);
     let out_path = PathBuf::from(args.get(pos + 2).ok_or("--render requires OUT.f32")?);
@@ -642,7 +430,7 @@ mod tests {
         }
     }
 
-    fn sample_device_config(sense: SenseMode) -> DeviceConfig {
+    pub(crate) fn sample_device_config(sense: SenseMode) -> DeviceConfig {
         DeviceConfig {
             schema_version: CONFIG_SCHEMA_VERSION,
             acoustic_id: 37,
@@ -787,7 +575,7 @@ mod tests {
         blob.extend_from_slice(&((1u16 << 8) | 22u16).to_le_bytes()); // unk1 = (N<<8) | 22
         blob.extend_from_slice(&0u32.to_le_bytes()); // pad0
         blob.extend_from_slice(&5420u16.to_le_bytes()); // r_mohm = 5.420 ohm
-        blob.extend_from_slice(&(24u16 * 128 + 64).to_le_bytes()); // 24.5 C in Q7
+        blob.extend_from_slice(&2450u16.to_le_bytes()); // 24.5 C, centidegrees
         blob.extend_from_slice(&0u32.to_le_bytes()); // pad1
         blob.extend_from_slice(&0u32.to_le_bytes()); // pad2
         blob.extend_from_slice(&0u16.to_le_bytes()); // pad3
@@ -800,7 +588,7 @@ mod tests {
         let recs = parse_spts_blob(&blob).unwrap();
         assert_eq!(recs.len(), 1);
         assert_eq!(recs[0].name, "spA0");
-        assert!((recs[0].r_ref_ohms - 5.420).abs() < 1e-9);
+        assert_eq!(recs[0].r_ref_ohms, f64::from(5420.0_f32 * 0.001));
         assert!((recs[0].t_ref_c - 24.5).abs() < 1e-9);
 
         // H8 regression: single bit flip in r_mohm MUST fail checksum validation.
@@ -2018,38 +1806,9 @@ mod tests {
                 Ok(true)
             }
         }
-        struct RecordingSink {
-            prepares: usize,
-            drops: usize,
-            writes: usize,
-        }
-        impl SpeakerOutputSink for RecordingSink {
-            fn prepare(&mut self) -> Result<(), RuntimeError> {
-                self.prepares += 1;
-                Ok(())
-            }
-            fn drop_stream(&mut self) -> Result<(), RuntimeError> {
-                self.drops += 1;
-                Ok(())
-            }
-            fn write_planar(&mut self, channels: &[&[f32]]) -> Result<(), RuntimeError> {
-                for ch in channels {
-                    assert!(ch.iter().all(|s| s.is_finite()));
-                }
-                self.writes += 1;
-                Ok(())
-            }
-        }
-        struct NoSense;
-        impl ViSenseSource for NoSense {
-            fn read_vi(&mut self, _: &mut [Vec<f32>], _: &mut [Vec<f32>], _: usize) -> Result<bool, RuntimeError> {
-                Ok(false)
-            }
-        }
-
-        let cfg = sample_device_config(SenseMode::OpenLoop);
+        let cfg = crate::runtime::tests::fixture();
         let mut pipe = SpeakerPipeline::new(&cfg).unwrap();
-        let mut lease = MockLease::default();
+        let (mut lease, mut sink, mut sense) = crate::runtime::tests::mock_session();
         let pf = 256usize;
         let tone: Vec<f32> = (0..pf)
             .map(|k| (0.25 * (2.0 * PI * 440.0 * k as f64 / 48_000.0).sin()) as f32)
@@ -2066,11 +1825,6 @@ mod tests {
             blocks.push((tone.clone(), tone.clone()));
         }
         let mut input = ScriptedInput { blocks, idx: 0 };
-        let mut sink = RecordingSink {
-            prepares: 0,
-            drops: 0,
-            writes: 0,
-        };
         let state_path = std::env::temp_dir().join("beatdropd_rt_test_state.json");
         let _ = std::fs::remove_file(&state_path);
         let opts = RuntimeOptions {
@@ -2080,13 +1834,13 @@ mod tests {
             control_socket: None,
             ..Default::default()
         };
-        run_rt_loop::<_, _, _, NoSense>(
+        run_rt_loop(
             &cfg,
             &mut pipe,
             &mut lease,
             &mut input,
             &mut sink,
-            None,
+            &mut sense,
             &opts,
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicU64::new(0.8_f64.to_bits())),
@@ -2094,15 +1848,14 @@ mod tests {
         )
         .unwrap();
 
-        // Must have armed twice (initial + wake after idle mute), renewed 29 periods
-        // (10 active + 14 silence-tail periods before the 15-period idle cutoff + 5 wake),
-        // written 29 active periods + ARM_SETTLE_PERIODS silent pre-roll periods per arm,
-        // and ended hardware-muted!
-        assert_eq!(lease.unmute_count, 2);
-        assert_eq!(lease.renew_count, 29);
-        assert!(lease.is_effectively_muted());
-        assert_eq!(sink.prepares, 2);
-        assert_eq!(sink.writes, 29 + 2 * ARM_SETTLE_PERIODS);
+        // Initial arm plus wake. Each arm verifies a fresh capture on
+        // silence before the first program period. The 29 program writes
+        // include 10 active, 14 silent tail and 5 after wake.
+        assert_eq!(lease.arms, 2);
+        assert_eq!(lease.renewals, 29 + 2);
+        assert!(!lease.held);
+        assert_eq!(sink.drops, 2);
+        assert_eq!(sink.writes, 29 + 2 * (ARM_SETTLE_PERIODS + 1));
         assert!(state_path.exists());
         let _ = std::fs::remove_file(&state_path);
 
@@ -2143,6 +1896,9 @@ mod tests {
         )
         .unwrap();
 
+        // Serialize transitions explicitly. A queued mute supersedes any
+        // older audio, even when both were sent before a single server read.
+        let (permit, proceed) = std::sync::mpsc::channel();
         let sock_c = sock_path.clone();
         let client_thread = std::thread::spawn(move || {
             let mut client = UnixAudioClient::connect(&sock_c).unwrap();
@@ -2154,11 +1910,11 @@ mod tests {
                 stereo[f * 2] = 0.25;
                 stereo[f * 2 + 1] = f32::NAN; // verify NaN sanitization across IPC boundary!
             }
-            client.send_interleaved(&stereo, 0.625, true, false).unwrap();
-            // PipeWire pause (!active, !muted): zeroes samples without triggering immediate mute.
-            client.send_interleaved(&stereo, 0.625, false, false).unwrap();
-            // Explicit desktop mute: triggers immediate hardware mute.
-            client.send_interleaved(&stereo, 0.625, true, true).unwrap();
+            for (active, muted) in [(true, false), (false, false), (true, true)] {
+                client.send_interleaved(&stereo, 0.625, active, muted,
+                    crate::ipc::boottime_ns().unwrap()).unwrap();
+                proceed.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+            }
         });
 
         let mut l = vec![0.0_f32; 256];
@@ -2174,11 +1930,14 @@ mod tests {
                 assert!((mvsc - 0.625).abs() < 1e-5);
                 assert!(!client_muted.load(Ordering::Relaxed));
                 saw_audio = true;
+                permit.send(()).unwrap();
             } else if saw_audio && !saw_pause && l[0] == 0.0 && !client_muted.load(Ordering::Relaxed) {
                 saw_pause = true;
+                permit.send(()).unwrap();
             } else if saw_pause && client_muted.load(Ordering::Relaxed) {
                 assert_eq!(l[0], 0.0);
                 saw_mute = true;
+                permit.send(()).unwrap();
                 break;
             }
         }
@@ -2436,7 +2195,7 @@ mod tests {
     #[test]
     fn audit_fail_closed_c2_h1_h2_h3_h5_h6_and_fault_guards() {
         use crate::lease::{DriverGainTarget, LeaseStatus, expected_vfs_for_amp_control};
-        use crate::runtime::{AudioInputSource, RuntimeOptions, SpeakerOutputSink, run_rt_loop};
+        use crate::runtime::{AudioInputSource, RuntimeOptions, run_rt_loop};
         use crate::thermal::{MIN_WORST_CASE_AMBIENT_C, ThermalModel, ThermalSnapshot};
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, AtomicU64};
@@ -2572,29 +2331,6 @@ mod tests {
                 Ok(true)
             }
         }
-        struct NullSink;
-        impl SpeakerOutputSink for NullSink {
-            fn prepare(&mut self) -> Result<(), crate::runtime::RuntimeError> {
-                Ok(())
-            }
-            fn drop_stream(&mut self) -> Result<(), crate::runtime::RuntimeError> {
-                Ok(())
-            }
-            fn write_planar(&mut self, _: &[&[f32]]) -> Result<(), crate::runtime::RuntimeError> {
-                Ok(())
-            }
-        }
-        struct NoSense;
-        impl crate::runtime::ViSenseSource for NoSense {
-            fn read_vi(
-                &mut self,
-                _: &mut [Vec<f32>],
-                _: &mut [Vec<f32>],
-                _: usize,
-            ) -> Result<bool, crate::runtime::RuntimeError> {
-                Ok(false)
-            }
-        }
         struct FailingStatusLease {
             unmuted: bool,
         }
@@ -2614,9 +2350,9 @@ mod tests {
             }
         }
 
-        let cfg = sample_device_config(SenseMode::OpenLoop);
+        let cfg = crate::runtime::tests::fixture();
         let mut pipe = SpeakerPipeline::new(&cfg).unwrap();
-        let mut lease = MockLease::default();
+        let (mut lease, mut sink, mut sense) = crate::runtime::tests::mock_session();
         // Path whose parent is a regular file cannot be created/written -> must refuse unmute!
         let blocker = std::env::temp_dir().join("beatdropd_test_blocker_file");
         std::fs::write(&blocker, b"x").unwrap();
@@ -2627,20 +2363,20 @@ mod tests {
             control_socket: None,
             ..Default::default()
         };
-        let res_bad = run_rt_loop::<_, _, _, NoSense>(
+        let res_bad = run_rt_loop(
             &cfg,
             &mut pipe,
             &mut lease,
             &mut OneToneInput { done: false },
-            &mut NullSink,
-            None,
+            &mut sink,
+            &mut sense,
             &opts_bad,
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicU64::new(0.8_f64.to_bits())),
             Arc::new(AtomicBool::new(false)),
         );
         assert!(res_bad.is_err(), "unwritable state_path must fail closed");
-        assert_eq!(lease.unmute_count, 0, "must NEVER unmute when dirty snapshot write fails");
+        assert_eq!(lease.arms, 0, "must NEVER unmute when dirty snapshot write fails");
         let _ = std::fs::remove_file(&blocker);
 
         // Fail-closed status() error + error exit must leave clean_shutdown=false on disk.
@@ -2653,13 +2389,13 @@ mod tests {
             control_socket: None,
             ..Default::default()
         };
-        let res_err = run_rt_loop::<_, _, _, NoSense>(
+        let res_err = run_rt_loop(
             &cfg,
             &mut pipe,
             &mut bad_lease,
             &mut OneToneInput { done: false },
-            &mut NullSink,
-            None,
+            &mut sink,
+            &mut sense,
             &opts_err,
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicU64::new(0.8_f64.to_bits())),

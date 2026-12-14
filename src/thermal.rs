@@ -103,20 +103,26 @@ impl ThermalSnapshot {
         }
         let json = serde_json::to_vec_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        let tmp = path.with_extension("json.tmp");
+        // Never follow a pre-existing temp file. A failed directory fsync
+        // is a failure to commit the dirty marker before granting playback.
+        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+        let mut opts = File::options();
+        #[cfg(unix)]
         {
-            let mut f = File::create(&tmp)?;
-            f.write_all(&json)?;
-            f.sync_all()?;
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
         }
-        fs::rename(&tmp, path)?;
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-            && let Ok(dir) = File::open(parent)
+        let mut f = opts.create_new(true).write(true).open(&tmp)?;
+        if let Err(e) = f.write_all(&json)
+            .and_then(|_| f.sync_all())
+            .and_then(|_| fs::rename(&tmp, path))
         {
-            let _ = dir.sync_all();
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
         }
-        Ok(())
+        let dir = path.parent().filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        File::open(dir)?.sync_all()
     }
 }
 
@@ -163,6 +169,8 @@ pub struct ThermalModel {
     dt_magnet_open_c: f64,
     last_measured_r: Option<f64>,
     vi_fallback_active: bool,
+    // Changes only the voltage expected from an attenuating output stage.
+    output_gain: f64,
     cmd_v_hist: [f64; 6],
     cmd_v_hist_idx: usize,
     cmd_v_hist_len: usize,
@@ -205,6 +213,7 @@ impl ThermalModel {
             dt_magnet_open_c: 0.0,
             last_measured_r: None,
             vi_fallback_active: false,
+            output_gain: 1.0,
             cmd_v_hist: [0.0; 6],
             cmd_v_hist_idx: 0,
             cmd_v_hist_len: 0,
@@ -221,6 +230,12 @@ impl ThermalModel {
 
     pub fn volts_full_scale(&self) -> f64 {
         self.volts_full_scale
+    }
+
+    pub(crate) fn set_output_attenuation(&mut self, gain: f64) {
+        assert!(gain > 0.0 && gain < 1.0);
+        self.output_gain = gain;
+        self.state.closed_loop_bias_c = self.state.closed_loop_bias_c.max(0.0);
     }
 
     pub fn set_volts_full_scale(&mut self, vfs: f64) {
@@ -287,6 +302,11 @@ impl ThermalModel {
         let mag_frac = (self.r_magnet / r_sum).clamp(0.35, 0.85);
         let coil_frac = (1.0 - mag_frac).max(0.15);
         (coil_frac * headroom, mag_frac * headroom)
+    }
+
+    pub(crate) fn within_limits(&self) -> bool {
+        self.coil_temp_c().is_finite() && self.coil_temp_c() < self.hard_limit_c
+            && self.magnet_temp_c().is_finite() && self.magnet_temp_c() < self.hard_limit_c
     }
 
     pub fn state(&self) -> DriverThermalState {
@@ -416,7 +436,7 @@ impl ThermalModel {
                             && v_cmd.is_finite()
                             && v_cmd >= 0.0
                         {
-                            self.cmd_v_hist[self.cmd_v_hist_idx] = v_cmd;
+                            self.cmd_v_hist[self.cmd_v_hist_idx] = v_cmd * self.output_gain;
                             self.cmd_v_hist_idx =
                                 (self.cmd_v_hist_idx + 1) % self.cmd_v_hist.len();
                             if self.cmd_v_hist_len < self.cmd_v_hist.len() {
@@ -538,6 +558,14 @@ impl ThermalModel {
             }
         }
 
+        // For the attenuated J715 output, physical feedback may increase
+        // the estimate. Never credit the reduction against modeled heating.
+        if self.output_gain < 1.0 {
+            p_eff = p_eff.max(p_open);
+            self.state.dt_coil_c = self.state.dt_coil_c.max(self.dt_coil_open_c);
+            self.state.dt_magnet_c = self.state.dt_magnet_c.max(self.dt_magnet_open_c);
+            self.state.closed_loop_bias_c = self.state.closed_loop_bias_c.max(0.0);
+        }
         let a_coil = (-dt_s / self.tau_coil).exp();
         let a_mag = (-dt_s / self.tau_magnet).exp();
         self.dt_coil_open_c =

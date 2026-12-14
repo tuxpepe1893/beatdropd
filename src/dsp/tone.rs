@@ -498,6 +498,60 @@ fn resonant_hp2_sec(f0: f64, q: f64, sr: f64) -> BiquadSec {
     )
 }
 
+// A J715 automation point moves the whole Butterworth shelf. The saved
+// type-0 slot stores its first edge in the anchor, while the other points
+// specify the geometric centre of the inner edges. Type 2 uses the first
+// edge throughout. Keep the original edge ratios even across a wide glide.
+#[derive(Clone, Copy, Debug)]
+enum ShelfMotion {
+    Band([f64; 4]),
+    Single([f64; 2]),
+}
+
+impl ShelfMotion {
+    fn reference(self) -> f64 {
+        match self {
+            Self::Band([_, b, c, _]) => (b * c).sqrt(),
+            Self::Single([a, _]) => a,
+        }
+    }
+
+    fn valid_at(self, hz: f64, sr: f64) -> bool {
+        if !sr.is_finite() || !(0.0 < hz && hz < sr * 0.5) {
+            return false;
+        }
+        let scale = hz / self.reference();
+        let edge = |f: f64| (f * scale) as f32;
+        let in_band = |f: f32| f > 0.0 && f64::from(f) < sr * 0.5;
+        match self {
+            Self::Band(edges) => {
+                let [a, b, c, d] = edges.map(edge);
+                in_band(a) && a < b && b < c && c < d && in_band(d)
+            }
+            Self::Single(edges) => {
+                let [a, b] = edges.map(edge);
+                in_band(a) && in_band(b) && a != b
+            }
+        }
+    }
+
+    fn design(self, hz: f32, db: f32, sr: f64, dst: &mut Vec<BiquadSec>) {
+        dst.clear();
+        let scale = f64::from(hz) / self.reference();
+        let edge = |f: f64| (f * scale) as f32;
+        match self {
+            Self::Band(edges) => {
+                let [a, b, c, d] = edges.map(edge);
+                design_cont_shelf(a, b, -db, DEFAULT_MAX_ORDER, sr, dst);
+                design_cont_shelf(c, d, db, DEFAULT_MAX_ORDER, sr, dst);
+            }
+            Self::Single([_, b]) => {
+                design_cont_shelf(hz, edge(b), db, DEFAULT_MAX_ORDER, sr, dst);
+            }
+        }
+    }
+}
+
 fn design_static_slot(
     slot: &ToneSlotConfig,
     f_hz: f32,
@@ -1742,6 +1796,7 @@ struct ToneCore {
     fold_phase_flip: bool,
     n_sec: usize,
     slot_caps: Vec<usize>,
+    shelf_motion: Vec<Option<ShelfMotion>>,
     biquadm: Option<BiquadmSetup>,
     dyn_slots: Vec<DynSlot>,
     // Pre-allocated RT scratch (zero allocs in steady-state process())
@@ -1879,6 +1934,7 @@ impl ToneCore {
             fold_phase_flip,
             n_sec,
             slot_caps,
+            shelf_motion: Vec::new(),
             biquadm,
             dyn_slots,
             dyn_scratch: DynScratch::new(has_dyn, n_ch),
@@ -1905,7 +1961,11 @@ impl ToneCore {
                     continue;
                 }
                 let (f_hz, g_db) = eval_slot_morph(slot, morph_param, morph_from_taper_db);
-                design_static_slot(slot, f_hz, g_db, self.sr, &mut self.tmp_secs);
+                if let Some(Some(shelf)) = self.shelf_motion.get(slot_idx) {
+                    shelf.design(f_hz, g_db, self.sr, &mut self.tmp_secs);
+                } else {
+                    design_static_slot(slot, f_hz, g_db, self.sr, &mut self.tmp_secs);
+                }
                 let cap = self.slot_caps.get(slot_idx).copied().unwrap_or(self.tmp_secs.len());
                 let take = self.tmp_secs.len().min(cap);
                 let pad = cap.saturating_sub(take);
@@ -2014,6 +2074,7 @@ enum StartupXfadeMode {
 #[derive(Clone, Debug)]
 pub struct ToneBank {
     n_ch: usize,
+    selection_closed: bool,
     morph_from_taper_db: bool,
     has_morph: bool,
     has_active_dsp: bool,
@@ -2086,6 +2147,7 @@ impl ToneBank {
 
         Self {
             n_ch,
+            selection_closed: false,
             morph_from_taper_db: cfg.morph_from_taper_db,
             has_morph,
             has_active_dsp,
@@ -2102,6 +2164,71 @@ impl ToneBank {
         }
     }
 
+    /// Select the J715 voicing law once, before any audio. Validate every
+    /// point before changing the bank. Only the active core follows volume,
+    /// and the startup crossfade still begins at the saved coefficients.
+    pub(super) fn select_j715_shelves(&mut self) -> Option<usize> {
+        if self.selection_closed {
+            return None;
+        }
+        self.selection_closed = true;
+        let mut plan = vec![None; self.slots.len()];
+        let mut anchors = Vec::new();
+        for (i, slot) in self.slots.iter().enumerate() {
+            let points = &slot.morph_points;
+            if points.is_empty() {
+                continue;
+            }
+            let shelf = match slot.filter_type {
+                ToneFilterType::BandShelf => {
+                    ShelfMotion::Band([slot.freq_hz, slot.q, slot.order, slot.threshold_db?])
+                }
+                ToneFilterType::FirstOrderShelf => {
+                    if !(slot.q.is_finite() && slot.q > 0.0) {
+                        return None;
+                    }
+                    if slot.q <= 20.0 {
+                        continue; // The ordinary, single-frequency high shelf.
+                    }
+                    ShelfMotion::Single([slot.freq_hz, slot.q])
+                }
+                _ => continue,
+            };
+            let mut matches = points.iter().enumerate().filter(|(_, p)| {
+                p.freq_hz == slot.freq_hz && p.gain_db == slot.gain_db
+            });
+            let (anchor, _) = matches.next()?;
+            if points.len() < 2
+                || matches.next().is_some()
+                || (anchor != 0 && anchor + 1 != points.len())
+            {
+                return None;
+            }
+            // Strict ordering after the f32 conversion used for interpolation.
+            // Between adjacent points the log-frequency glide is monotonic.
+            let mut previous = f32::NEG_INFINITY;
+            for (j, point) in points.iter().enumerate() {
+                let control = point.mvsc as f32;
+                let hz = if j == anchor { shelf.reference() } else { point.freq_hz };
+                if !control.is_finite()
+                    || control <= previous
+                    || !(point.gain_db as f32).is_finite()
+                    || !shelf.valid_at(f64::from(hz as f32), self.main_core.sr)
+                {
+                    return None;
+                }
+                previous = control;
+            }
+            anchors.push((i, anchor, shelf.reference()));
+            plan[i] = Some(shelf);
+        }
+        for &(i, anchor, reference) in &anchors {
+            self.slots[i].morph_points[anchor].freq_hz = reference;
+        }
+        self.main_core.shelf_motion = plan;
+        Some(anchors.len())
+    }
+
     /// Process planar audio channels in-place at volume control `mvsc` and optional `taper_db`.
     pub fn process(&mut self, channels: &mut [&mut [f32]], mvsc: f64, taper_db: Option<f64>) {
         let n_ch = channels.len().min(self.n_ch).min(32);
@@ -2113,6 +2240,7 @@ impl ToneBank {
             return;
         }
 
+        self.selection_closed = true;
         if self.has_morph {
             let morph_param = if self.morph_from_taper_db {
                 taper_db.unwrap_or(0.0)
@@ -2292,5 +2420,154 @@ impl ToneBank {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod j715_shelf_tests {
+    use super::*;
+    use crate::config::VolumeMorphPoint;
+
+    fn point(mvsc: f64, freq_hz: f64, gain_db: f64) -> VolumeMorphPoint {
+        VolumeMorphPoint { mvsc, freq_hz, gain_db }
+    }
+
+    fn band() -> ToneSlotConfig {
+        ToneSlotConfig {
+            filter_type: ToneFilterType::BandShelf,
+            channel_mask: 3,
+            freq_hz: 40.0,
+            q: 60.0,
+            order: 135.0,
+            threshold_db: Some(180.0),
+            gain_db: -6.0,
+            attack_ms: None,
+            release_ms: None,
+            enable_ar: None,
+            morph_points: vec![point(0.0, 40.0, -6.0), point(1.0, 360.0, -2.0)],
+        }
+    }
+
+    fn bank(slots: Vec<ToneSlotConfig>) -> ToneBank {
+        let cfg = ToneBankConfig {
+            phase_flip_mask: 0,
+            input_gain_db: 0.0,
+            output_gain_db: 0.0,
+            morph_from_taper_db: false,
+            slots,
+        };
+        ToneBank::new(&cfg, 2, 48_000.0)
+    }
+
+    // Compare coefficients against an independently positioned static slot.
+    // A gain-only check misses a reversed slope or a shifted crossover.
+    fn check_slot(bank: &mut ToneBank, slider: f64, expected: &ToneSlotConfig) {
+        bank.process(&mut [&mut [0.; 8], &mut [0.; 8]], slider, None);
+        let mut sections = Vec::new();
+        design_static_slot(
+            expected,
+            expected.freq_hz as f32,
+            expected.gain_db as f32,
+            48_000.0,
+            &mut sections,
+        );
+        assert!(sections.len() <= bank.main_core.slot_caps[0]);
+        sections.resize(bank.main_core.slot_caps[0], BiquadSec::identity());
+        let coefficients = |s: &BiquadSec| [s.b0, s.b1, s.b2, s.a1, s.a2];
+        for channel in &bank.main_core.ch_secs {
+            assert!(channel.iter().take(sections.len()).map(coefficients)
+                .eq(sections.iter().map(coefficients)));
+        }
+    }
+
+    #[test]
+    fn band_moves_all_edges_and_preserves_gain_interpolation() {
+        let mut selected = bank(vec![band()]);
+        assert_eq!(selected.select_j715_shelves(), Some(1));
+        assert_eq!(selected.select_j715_shelves(), None);
+        // Saved inner edges at 60 and 135 give a 90 Hz centre. At half
+        // travel the log interpolation to 360 Hz doubles every frequency.
+        for (slider, scale, gain_db) in [(0., 1., -6.), (0.5, 2., -4.), (1., 4., -2.)] {
+            let expected = ToneSlotConfig {
+                freq_hz: 40. * scale,
+                q: 60. * scale,
+                order: 135. * scale,
+                threshold_db: Some(180. * scale),
+                gain_db,
+                ..band()
+            };
+            check_slot(&mut selected, slider, &expected);
+        }
+        let mut original = bank(vec![band()]);
+        check_slot(&mut original, 1., &ToneSlotConfig {
+            freq_hz: 360.,
+            gain_db: -2.,
+            ..band()
+        });
+        assert_eq!(original.select_j715_shelves(), None);
+    }
+
+    #[test]
+    fn type_two_preserves_direction_and_accepts_the_saved_endpoint_last() {
+        for q in [80., 180.] {
+            let slot = ToneSlotConfig {
+                filter_type: ToneFilterType::FirstOrderShelf,
+                freq_hz: 120.,
+                q,
+                morph_points: vec![point(0., 240., -2.), point(1., 120., -6.)],
+                ..band()
+            };
+            let mut selected = bank(vec![slot.clone()]);
+            assert_eq!(selected.select_j715_shelves(), Some(1));
+            check_slot(&mut selected, 1., &slot);
+            check_slot(&mut selected, 0., &ToneSlotConfig {
+                freq_hz: 240.,
+                q: q * 2.,
+                gain_db: -2.,
+                ..slot
+            });
+        }
+    }
+
+    #[test]
+    fn malformed_second_slot_cannot_partially_select_the_first() {
+        for case in 0..11 {
+            let mut bad = band();
+            match case {
+                0 => bad.morph_points[0].gain_db = -5.,
+                1 => bad.morph_points[1] = point(1., 40., -6.),
+                2 => {
+                    bad.morph_points[0].mvsc = 0.5;
+                    bad.morph_points.insert(0, point(0., 90., -5.));
+                }
+                3 => bad.morph_points[1].mvsc = 0.,
+                4 => bad.morph_points.truncate(1),
+                5 => bad.threshold_db = None,
+                6 => bad.order = bad.q,
+                7 => bad.morph_points[1].freq_hz = 12_000., // upper edge at Nyquist
+                8 => bad.morph_points[1].freq_hz = 0.,
+                9 => bad.morph_points[1].mvsc = f64::NAN,
+                _ => bad.morph_points[1].gain_db = f64::NAN,
+            }
+            let mut invalid = bank(vec![band(), bad]);
+            assert_eq!(invalid.select_j715_shelves(), None, "case {case}");
+            assert_eq!(invalid.slots[0].morph_points[0].freq_hz, 40.);
+            assert!(invalid.main_core.shelf_motion.is_empty());
+        }
+    }
+
+    #[test]
+    fn static_and_ordinary_high_shelves_are_unchanged() {
+        let fixed = ToneSlotConfig { morph_points: vec![], ..band() };
+        let ordinary = ToneSlotConfig {
+            filter_type: ToneFilterType::FirstOrderShelf,
+            q: 0.707,
+            ..band()
+        };
+        let mut selected = bank(vec![fixed.clone(), ordinary.clone()]);
+        assert_eq!(selected.select_j715_shelves(), Some(0));
+        assert_eq!(selected.select_j715_shelves(), None);
+        let mut combined = bank(vec![fixed, band(), ordinary, band()]);
+        assert_eq!(combined.select_j715_shelves(), Some(2));
     }
 }

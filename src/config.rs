@@ -166,7 +166,7 @@ pub struct SptsRecord {
     pub name: String,
     /// Factory-measured voice-coil DC resistance in ohms (`r_mohm / 1000.0`).
     pub r_ref_ohms: f64,
-    /// Voice-coil temperature during factory measurement in °C (`temp_q7 / 128.0`).
+    /// Voice-coil temperature during factory measurement in °C (`raw * 0.01`).
     pub t_ref_c: f64,
 }
 
@@ -214,7 +214,7 @@ impl HardwareIdentity {
                 "product/audio/speaker-thiele-small",
             ],
         )? {
-            Some(bytes) => parse_spts_blob(&bytes).unwrap_or_default(), // Corrupt/invalid spts -> fall back conservatively to uncalibrated
+            Some(bytes) => parse_spts_blob(&bytes)?,
             None => Vec::new(),
         };
 
@@ -286,7 +286,7 @@ fn read_dt_bytes_first(
 /// Layout (verified from ADT structure):
 /// - 4-byte header: `unk0: u16le`, `unk1: u16le`
 /// - N × 22-byte speaker records:
-///   `pad0: u32le`, `r_mohm: u16le`, `temp_q7: u16le`, `pad1: u32le`,
+///   `pad0: u32le`, `r_mohm: u16le`, `temp_raw: u16le`, `pad1: u32le`,
 ///   `pad2: u32le`, `pad3: u16le`, `name_fourcc: u32le` (rendered big-endian ASCII)
 /// - 2-byte trailing `checksum: u16le`
 pub fn parse_spts_blob(bytes: &[u8]) -> Result<Vec<SptsRecord>, ConfigError> {
@@ -316,6 +316,15 @@ pub fn parse_spts_blob(bytes: &[u8]) -> Result<Vec<SptsRecord>, ConfigError> {
         });
     }
 
+    // Aurora 25e529438909bcc5, based on macOS SpTS decoding probes:
+    // version 2 uses f32 decimal products for both R and T. The J715 port
+    // deliberately accepts only the reviewed 22-byte stride header.
+    if bytes[..2] != [2, 0] {
+        return Err(ConfigError::InvalidDeviceTree {
+            prop: "speaker-thiele-small".to_string(),
+            detail: "unsupported record version".to_string(),
+        });
+    }
     // Validate header record framing: unk1 = (n_records << 8) | 22, and reject all-zero blobs.
     let unk1 = u16::from_le_bytes([bytes[2], bytes[3]]);
     if (unk1 & 0xff) as usize != RECORD_LEN || (unk1 >> 8) as usize != n {
@@ -353,15 +362,15 @@ pub fn parse_spts_blob(bytes: &[u8]) -> Result<Vec<SptsRecord>, ConfigError> {
         let off = HEADER_LEN + i * RECORD_LEN;
         let rec = &bytes[off..off + RECORD_LEN];
         let r_mohm = u16::from_le_bytes([rec[4], rec[5]]);
-        let temp_q7 = u16::from_le_bytes([rec[6], rec[7]]);
+        let temp_raw = u16::from_le_bytes([rec[6], rec[7]]);
         let fourcc = u32::from_le_bytes([rec[18], rec[19], rec[20], rec[21]]);
         let name_bytes = fourcc.to_be_bytes();
         let name = String::from_utf8_lossy(&name_bytes).into_owned();
 
         records.push(SptsRecord {
             name,
-            r_ref_ohms: (r_mohm as f64) / 1000.0,
-            t_ref_c: (temp_q7 as f64) / 128.0,
+            r_ref_ohms: f64::from(f32::from(r_mohm) * 0.001),
+            t_ref_c: f64::from(f32::from(temp_raw) * 0.01),
         });
     }
     Ok(records)
@@ -1694,8 +1703,22 @@ impl DeviceConfig {
         Ok(())
     }
 
-    /// Apply per-unit ADT `spts` calibration records onto matching drivers by `spts_key`.
+    /// Bind J715 SpTS by position and retain Gravity key lookup on other boards.
     pub fn apply_spts(&mut self, records: &[SptsRecord]) {
+        // Aurora 25e529438909bcc5: SpTS record c describes unit c. The
+        // factory FourCC describes provenance, never a channel permutation.
+        // Discard the *whole* calibration on a count mismatch. J715 startup
+        // rejects any driver with no valid on-unit calibration.
+        if self.acoustic_id == 38 {
+            let complete = self.safety.drivers.len() == 6 && records.len() == 6;
+            for (index, driver) in self.safety.drivers.iter_mut().enumerate() {
+                driver.unit_calibration = complete.then(|| UnitCalibration {
+                    r_ref_ohms: records[index].r_ref_ohms,
+                    t_ref_c: records[index].t_ref_c,
+                });
+            }
+            return;
+        }
         let by_name: HashMap<&str, &SptsRecord> =
             records.iter().map(|r| (r.name.as_str(), r)).collect();
         for d in &mut self.safety.drivers {

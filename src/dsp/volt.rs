@@ -15,6 +15,8 @@ const LN10_OVER_20: f32 = (std::f64::consts::LN_10 / 20.0) as f32;
 #[derive(Debug, Clone)]
 pub struct Stage06VolumeTaper {
     curve_db: Vec<f64>,
+    // Enabled only on the digest-checked J715 SGv2 program path.
+    hal_min_db: Option<f64>,
     r: f32,
     b: f32,
     h: [f32; 8],
@@ -54,6 +56,7 @@ impl Stage06VolumeTaper {
 
         Self {
             curve_db: cfg.curve_db.clone(),
+            hal_min_db: None,
             r,
             b,
             h,
@@ -67,8 +70,29 @@ impl Stage06VolumeTaper {
         }
     }
 
-    /// Evaluates the piecewise-linear volume taper curve in dB (`f64`) for downstream stages.
+    // Gravity inserts STANDARD_TAPER_DB for the joined pair of mvol
+    // gains. Its endpoints match this device's HAL configuration, but
+    // interpolation between the saved knots does not implement that law.
+    #[cfg(any(test, feature = "sgv2-voicing"))]
+    pub(super) fn select_j715_hal(&mut self) -> bool {
+        if self.hal_min_db.is_some()
+            || self.block_idx != 0
+            || self.curve_db.len() != 17
+            || self.curve_db[0] != -63.5
+            || self.curve_db[16] != 0.
+            || !self.curve_db.windows(2).all(|p| p[0] < p[1])
+        {
+            return false;
+        }
+        self.hal_min_db = Some(self.curve_db[0]);
+        true
+    }
+
+    /// Evaluate the active volume law for downstream stages.
     pub fn gain_db(&self, mvsc: f64) -> f64 {
+        if let Some(min_db) = self.hal_min_db {
+            return min_db + (-min_db) * mvsc.clamp(0., 1.).sqrt();
+        }
         if self.curve_db.is_empty() {
             return 0.0;
         }
@@ -83,6 +107,9 @@ impl Stage06VolumeTaper {
     }
 
     fn eval_curve_gain_f32(&self, mvsc: f64) -> f32 {
+        if self.hal_min_db.is_some() {
+            return expf((self.gain_db(mvsc) as f32) * LN10_OVER_20);
+        }
         if self.curve_db.is_empty() {
             return 1.0f32;
         }
@@ -265,5 +292,56 @@ impl Stage06VolumeTaper {
 
         self.block_idx = self.block_idx.saturating_add(1);
         g_db
+    }
+}
+
+#[cfg(test)]
+mod hal_tests {
+    use super::*;
+
+    fn ramp() -> VolumeTaperConfig {
+        VolumeTaperConfig {
+            curve_db: (0..=16).map(|i| -63.5 * (1. - i as f64 / 16.)).collect(),
+        }
+    }
+
+    #[test]
+    fn device_law_is_opt_in_and_applied_once() {
+        let mut stage = Stage06VolumeTaper::new(&ramp(), 2, 48000.);
+        assert_eq!(stage.gain_db(0.25), -47.625);
+        assert!(stage.select_j715_hal());
+        assert!(!stage.select_j715_hal());
+        for i in 0..=256 {
+            let x = i as f64 / 256.;
+            let expected = -63.5 * (1. - x.sqrt());
+            assert!((stage.gain_db(x) - expected).abs() < 1e-12);
+            assert!((stage.eval_curve_gain_f32(x) as f64 - 10f64.powf(expected / 20.)).abs() < 1e-6);
+        }
+        let mut stereo = [[0.125f32; 512]; 2];
+        let db = stage.process(&mut stereo.each_mut().map(|row| &mut row[..]), 0.25);
+        assert_eq!(db, -31.75);
+        for sample in stereo.into_iter().flatten() {
+            assert!((sample as f64 - 0.125 * 10f64.powf(db / 20.)).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn refuse_wrong_or_active_taper() {
+        for bad in 0..6 {
+            let mut cfg = ramp();
+            match bad {
+                0 => cfg.curve_db[0] -= 1.,
+                1 => cfg.curve_db[16] += 0.1,
+                2 => cfg.curve_db[5] = f64::NAN,
+                3 => cfg.curve_db.swap(3, 4),
+                4 => cfg.curve_db.truncate(16),
+                _ => (),
+            }
+            let mut stage = Stage06VolumeTaper::new(&cfg, 2, 48000.);
+            if bad == 5 {
+                stage.process(&mut [&mut [0.1; 16]], 0.2);
+            }
+            assert!(!stage.select_j715_hal());
+        }
     }
 }

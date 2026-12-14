@@ -1150,6 +1150,21 @@ impl SafetyEngine {
             .collect()
     }
 
+    pub(crate) fn set_output_attenuation(&mut self, gain: f64) {
+        for ch in &mut self.channels {
+            ch.thermal.set_output_attenuation(gain);
+        }
+    }
+
+    pub(crate) fn temperatures_valid(&self) -> bool {
+        self.channels.iter().all(|ch| ch.thermal.within_limits())
+    }
+
+    /// Copy only fixed-size numerical state on the active audio thread.
+    pub(crate) fn thermal_states(&self) -> impl Iterator<Item = DriverThermalState> + '_ {
+        self.channels.iter().map(|ch| ch.thermal.state())
+    }
+
     pub fn snapshot_with_clean(&self, now_unix_s: u64, clean_shutdown: bool) -> ThermalSnapshot {
         let (boot_id, saved_boottime_s) = current_boot_id_and_boottime();
         ThermalSnapshot {
@@ -1238,7 +1253,7 @@ impl SafetyEngine {
     /// Load thermal state file; if missing or corrupt, conservatively assume a warm reboot (C12).
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn load_state_file(&mut self, path: &Path) -> std::io::Result<bool> {
-        if !path.exists() {
+        if !path.try_exists()? {
             self.assume_warm_start();
             return Ok(false);
         }
@@ -1256,6 +1271,21 @@ impl SafetyEngine {
                 return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e));
             }
         };
+        if snap.version != 2
+            || snap.drivers.len() != self.channels.len()
+            || snap.drivers.iter().zip(&self.channels).any(|((name, state), ch)| {
+                name != &ch.name
+                    || !(0.0..=200.0).contains(&state.dt_coil_c)
+                    || !(0.0..=200.0).contains(&state.dt_magnet_c)
+                    || !(-5.0..=80.0).contains(&state.closed_loop_bias_c)
+            })
+        {
+            self.assume_warm_start();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "wrong thermal snapshot version, drivers or state",
+            ));
+        }
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -1265,7 +1295,7 @@ impl SafetyEngine {
     }
 }
 
-fn current_boot_id_and_boottime() -> (Option<String>, Option<u64>) {
+pub(crate) fn current_boot_id_and_boottime() -> (Option<String>, Option<u64>) {
     #[cfg(target_os = "linux")]
     {
         let boot_id = fs::read_to_string("/proc/sys/kernel/random/boot_id")
